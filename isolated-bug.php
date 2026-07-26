@@ -34,11 +34,19 @@ final class ContestTimezone
         return $dateTimeZone->getOffset(new DateTime('now')) / 3600;
     }
 
-    /** Mirrors Timezone::getTimezoneValue() — parses label left of ')'. */
+    /**
+     * Mirrors Timezone::getTimezoneValue().
+     * Must NOT parse the stale "(GMT+02:00)" label — Egypt DST makes summer UTC+3.
+     * Derive from IANA zone so winter stays +2 and summer is +3.
+     */
     public function getTimezoneValue()
     {
-        $matches = explode(')', $this->name);
-        return trim($matches[0], '(');
+        $offset = $this->getOffset();
+        $sign = $offset >= 0 ? '+' : '-';
+        $abs = abs($offset);
+        $hours = (int) floor($abs);
+        $minutes = (int) round(($abs - $hours) * 60);
+        return sprintf('GMT%s%02d:%02d', $sign, $hours, $minutes);
     }
 }
 
@@ -65,12 +73,17 @@ function cip_capture_clock_in_local_string()
 // ---------------------------------------------------------------------------
 function cip_store_as_gmt($localWallString)
 {
-    $time = strtotime($localWallString);
-    if (!$time) {
+    // Interpret wall time in the request IANA zone, then persist GMT-at-rest.
+    $localTz = new DateTimeZone(date_default_timezone_get());
+    $dt = DateTime::createFromFormat('Y-m-d H:i', $localWallString, $localTz);
+    if (!$dt) {
+        $dt = DateTime::createFromFormat('Y-m-d H:i:s', $localWallString, $localTz);
+    }
+    if (!$dt) {
         return null;
     }
-    // "save the time with GMT timezone"
-    return gmdate('Y-m-d H:i:s', $time);
+    $dt->setTimezone(new DateTimeZone('GMT'));
+    return $dt->format('Y-m-d H:i:s');
 }
 
 // ---------------------------------------------------------------------------
@@ -78,11 +91,9 @@ function cip_store_as_gmt($localWallString)
 // ---------------------------------------------------------------------------
 function cip_convert_gmt_string_to_current_timezone($gmtValueFromDb)
 {
-    $time = strtotime($gmtValueFromDb);
-    $value = date('Y-m-d H:i:s', $time);
-    $timezone = date_default_timezone_get();
-    $dateTimeObject = new DateTime($value, new DateTimeZone('GMT'));
-    $dateTimeObject->setTimezone(new DateTimeZone($timezone));
+    // DB value is GMT; do not strtotime() it in the local zone first.
+    $dateTimeObject = new DateTime($gmtValueFromDb, new DateTimeZone('GMT'));
+    $dateTimeObject->setTimezone(new DateTimeZone(date_default_timezone_get()));
     return $dateTimeObject;
 }
 
@@ -96,7 +107,7 @@ function cip_get_clock_in_view($gmtValueFromDb, $format = TIMESHEET_SAVING_FORMA
 }
 
 // ---------------------------------------------------------------------------
-// Mirrors CIPCalendar.js calcTZDate — fixed numeric hour offset (JS port)
+// Mirrors CIPCalendar.js calcTZDate — prefer IANA; fixed offset ignores DST.
 // ---------------------------------------------------------------------------
 function cip_calc_tz_date_from_offset($utcTimestamp, $offsetHours)
 {
@@ -105,22 +116,20 @@ function cip_calc_tz_date_from_offset($utcTimestamp, $offsetHours)
     return $utcTimestamp + (int) round($offsetHours * 3600);
 }
 
-// ---------------------------------------------------------------------------
-// Mirrors DateTimeUtil fragment — static offset map has NO Africa/Cairo
-// ---------------------------------------------------------------------------
-$CIP_ZONE_LIST = array(
-    'Europe/Minsk' => 2.00,   // +2.00 maps here — not Cairo
-    'Asia/Kuwait'  => 3.00,   // +3.00 maps here — not Cairo summer
-);
+/** DST-safe replacement: apply Africa/Cairo (or any IANA) offset at that instant. */
+function cip_calc_tz_date_from_iana($utcTimestamp, $ianaCode)
+{
+    $at = new DateTime('@' . $utcTimestamp);
+    $offsetHours = (new DateTimeZone($ianaCode))->getOffset($at) / 3600;
+    return cip_calc_tz_date_from_offset($utcTimestamp, $offsetHours);
+}
 
 // ---------------------------------------------------------------------------
-// Reproduction helper: simulate STALE Africa/Cairo (fixed UTC+2 year-round)
-// Real Egypt summer (post-2023) is UTC+3. Legacy CIP servers / old tzdata
-// often still behaved like fixed +2 — matching the UI label "(GMT+02:00)".
+// Mirrors DateTimeUtil fragment — do not resolve Cairo via static UTC offset.
+// Always use person timezone IANA code (e.g. Africa/Cairo).
 // ---------------------------------------------------------------------------
-function cip_simulate_stale_cairo_fixed_plus2()
-{
-    // Etc/GMT-2 means UTC+2 (POSIX sign inversion). Use as stand-in for
-    // outdated Africa/Cairo rules that ignored restored Egypt DST.
-    date_default_timezone_set('Etc/GMT-2');
-}
+$CIP_ZONE_LIST = array(
+    'Europe/Minsk' => 2.00,
+    'Asia/Kuwait'  => 3.00,
+    // Africa/Cairo omitted on purpose: its offset is seasonal (+2/+3).
+);
